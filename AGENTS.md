@@ -4,7 +4,7 @@ Context and engineering reference for AI coding agents working in this repositor
 
 ## Project Overview
 
-**AllOverTheWorld** is a multithreaded, low-latency remote desktop application written in Python. It streams a Host desktop (Windows via `dxcam`/DXGI, or macOS/Linux fallback via `mss`) to a cross-platform **PyQt6** Client over two raw TCP sockets, using a custom "Dirty Rectangles" PNG delta pipeline for video and length-prefixed JSON for input events. Authentication uses TOTP (Google Authenticator / Base32) with asynchronous SMTP login alerts.
+**AllOverTheWorld** is a multithreaded, low-latency remote desktop application written in Python. It streams a Host desktop (Windows via `dxcam`/DXGI, or macOS/Linux fallback via `mss`) to a cross-platform **PyQt6** Client over two raw TCP sockets, using a custom "Dirty Rectangles" raw-`zlib` delta pipeline for video and length-prefixed JSON for input events. Authentication uses TOTP (Google Authenticator / Base32) with asynchronous SMTP login alerts.
 
 ## Repository Layout
 
@@ -12,7 +12,7 @@ Context and engineering reference for AI coding agents working in this repositor
 AllOverTheWorld/
 ├── host/
 │   ├── main.py              # Entry point: TOTP handshake, dual TCP listeners (5050/5051), SMTP alerts
-│   ├── video_thread.py      # Screen capture (dxcam/mss), dirty-rectangle diffing, PNG encoding & binary framing
+│   ├── video_thread.py      # Screen capture (dxcam/mss), dirty-rectangle diffing (cv2.boundingRect), zlib compression & binary framing
 │   ├── input_thread.py      # Input socket reader, OS modifier translation (Mac <-> Win), pynput execution
 │   ├── setup_auth.py        # One-time Base32 TOTP secret & QR code generator (outputs authenticator_qr.png)
 │   ├── email_template.txt   # Plain-text template for SMTP connection alerts ({client_ip}, {client_os}, {timestamp})
@@ -32,9 +32,9 @@ AllOverTheWorld/
 - **Port 5050 — Video Stream (`host/video_thread.py` <-> `VideoReceiverThread` in `client/client.py`)**
   - **Auth Handshake:** Client sends `struct.pack(">L", len(payload)) + payload`, where `payload` is UTF-8 JSON `{"token": "<6-digit TOTP>", "client_os": "mac"|"windows"}` (max 1024 bytes). Server closes the socket immediately on failure.
   - **Video Frames:** Host streams variable-size delta patches prefixed with a fixed **12-byte big-endian header**:
-    `struct.pack(">LHHHH", size, x, y, w, h)` (`size`: 4B unsigned int, `x, y, w, h`: 2B unsigned shorts) followed by `size` bytes of PNG-encoded BGR image data (`cv2.IMWRITE_PNG_COMPRESSION = 2`).
+    `struct.pack(">LHHHH", size, x, y, w, h)` (`size`: 4B unsigned int, `x, y, w, h`: 2B unsigned shorts) followed by `size` bytes of `zlib`-compressed (`level=1`) contiguous BGR `uint8` pixel data (`h * w * 3` bytes uncompressed). Client decompresses via `zlib.decompress` and reshapes to `(h, w, 3)`.
   - **First Frame Contract:** The first frame sent after connection is always the full screen (`x=0, y=0, w=host_w, h=host_h`). The client uses this first patch's `w, h` to initialize `self.master_canvas`, `self.host_width`, and `self.host_height`.
-  - **Delta Pipeline:** Subsequent frames compute `cv2.absdiff(curr_frame, prev_frame)` -> grayscale -> `cv2.threshold(..., 15, 255, THRESH_BINARY)`. If no pixels changed, nothing is sent. Otherwise, the bounding box is padded by 2px on each side to preserve anti-aliased text edges.
+  - **Delta Pipeline:** Subsequent frames compute `cv2.absdiff(curr_frame, prev_frame)` -> grayscale -> `cv2.threshold(..., 15, 255, THRESH_BINARY)` -> `cv2.boundingRect(thresh)`. If `bw == 0 or bh == 0`, nothing is sent. Otherwise, the bounding box is padded by 2px on each side (clamped to frame bounds) to preserve anti-aliased text edges.
 
 - **Port 5051 — Input Stream (`host/input_thread.py` <-> `RemoteDesktopClient` in `client/client.py`)**
   - **Auth Handshake:** Same 4-byte length-prefixed JSON TOTP handshake. Only the Input Server triggers `send_alert_email` (in a daemon thread) to avoid duplicate emails per session.
@@ -77,5 +77,5 @@ python host/setup_auth.py
 Keep these in mind when diagnosing bugs:
 1. **macOS Qt Modifier Swap (`client/client.py:_get_key_name`):** On macOS, Qt swaps `Control` and `Meta` by default (`Qt.Key.Key_Control` = Command, `Qt.Key.Key_Meta` = Control), which can invert `cmd`/`ctrl` mapping when combined with `MAC_TO_WIN_MAP` in `host/input_thread.py`.
 2. **Handshake Partial Reads (`host/main.py:authenticate_client`):** Uses raw `client_socket.recv(4)` and `client_socket.recv(msglen)` instead of `recvall`, which can fail on fragmented TCP packets.
-3. **Video Loop CPU Spin (`host/video_thread.py`):** When `curr_frame is None` or no pixels change (`len(y_indices) == 0`), the `while True` loop immediately `continue`s without yielding/sleeping, which can peg a CPU core (especially on the `mss` path).
+3. **Video Loop CPU Spin (`host/video_thread.py`):** When `curr_frame is None` or no pixels change (`bw == 0 or bh == 0`), the `while True` loop immediately `continue`s without yielding/sleeping, which can peg a CPU core (especially on the `mss` path).
 4. **Concurrent Video Clients (`host/main.py` / `host/video_thread.py`):** Each accepted connection on Port 5050 spawns a new `video_stream_worker` without limiting concurrent sessions; multiple `dxcam` instances on Windows can conflict.

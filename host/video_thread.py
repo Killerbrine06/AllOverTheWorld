@@ -1,6 +1,7 @@
 import socket
 import threading
 import struct
+import zlib
 import numpy as np
 import cv2
 
@@ -23,10 +24,6 @@ else:
     import mss
 
 def video_stream_worker(client_socket):
-    # PNG Compression Level: 0 (fastest/largest) to 9 (slowest/smallest)
-    # Level 2 is the real-time sweet spot for lossless UI patches
-    encode_param = [int(cv2.IMWRITE_PNG_COMPRESSION), 2]
-    
     camera = None
     sct = None
     if IS_WINDOWS:
@@ -63,31 +60,24 @@ def video_stream_worker(client_socket):
                 # Threshold ignores minor GPU/video rendering noise
                 _, thresh = cv2.threshold(gray_diff, 15, 255, cv2.THRESH_BINARY)
                 
-                y_indices, x_indices = np.where(thresh > 0)
+                x_min, y_min, bw, bh = cv2.boundingRect(thresh)
                 
                 # If zero pixels changed, skip transmitting entirely!
-                if len(y_indices) == 0 or len(x_indices) == 0:
+                if bw == 0 or bh == 0:
                     continue
-                
-                x_min, x_max = int(np.min(x_indices)), int(np.max(x_indices))
-                y_min, y_max = int(np.min(y_indices)), int(np.max(y_indices))
                 
                 # Add 2-pixel padding so anti-aliased font edges aren't clipped
                 x = max(0, x_min - 2)
                 y = max(0, y_min - 2)
-                w = min(curr_frame.shape[1] - x, (x_max - x_min) + 4)
-                h = min(curr_frame.shape[0] - y, (y_max - y_min) + 4)
+                w = min(curr_frame.shape[1], x_min + bw + 2) - x
+                h = min(curr_frame.shape[0], y_min + bh + 2) - y
                 
                 patch = curr_frame[y:y+h, x:x+w]
                 prev_frame = curr_frame.copy()
                 # ---------------------------------
 
-            # 3. Compress ONLY the patch to PNG (Lossless)
-            result, encoded_patch = cv2.imencode('.png', patch, encode_param)
-            if not result:
-                continue
-                
-            data = encoded_patch.tobytes()
+            # 3. Compress ONLY the raw BGR patch with zlib (lossless, level 1 for real-time speed)
+            data = zlib.compress(np.ascontiguousarray(patch), level=1)
             size = len(data)
             
             # 4. Pack 12-Byte Header: [Size(L), X(H), Y(H), W(H), H(H)] + Patch Bytes

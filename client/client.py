@@ -3,6 +3,7 @@ import socket
 import struct
 import json
 import threading
+import zlib
 import cv2
 import argparse
 import numpy as np
@@ -81,8 +82,8 @@ class AuthDialog(QDialog):
 
 class VideoReceiverThread(QThread):
     """
-    Runs in the background, receiving PNG delta patches with 12-byte headers,
-    decoding them, and emitting coordinates + frame to the main GUI thread.
+    Runs in the background, receiving zlib-compressed BGR delta patches with 12-byte headers,
+    decompressing them, and emitting coordinates + frame to the main GUI thread.
     """
     # Signal: (x, y, width, height, decoded_opencv_patch)
     patch_received = pyqtSignal(int, int, int, int, np.ndarray)
@@ -143,11 +144,13 @@ class VideoReceiverThread(QThread):
                 if not frame_data:
                     break
                     
-                # 4. Decode PNG patch to numpy array
-                nparr = np.frombuffer(frame_data, np.uint8)
-                patch = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                # 4. Decompress raw BGR patch to numpy array
+                raw_bytes = zlib.decompress(frame_data)
+                if len(raw_bytes) != h * w * 3:
+                    continue
+                patch = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, w, 3))
                 
-                if patch is not None and self._running:
+                if self._running:
                     self.patch_received.emit(x, y, w, h, patch)
                     
         except OSError as e:
