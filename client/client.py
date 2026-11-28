@@ -2,6 +2,7 @@ import sys
 import socket
 import struct
 import json
+import threading
 import cv2
 import argparse
 import numpy as np
@@ -80,7 +81,7 @@ class AuthDialog(QDialog):
 
 class VideoReceiverThread(QThread):
     """
-    Runs in the background, receiving JPEG patches with 12-byte headers, 
+    Runs in the background, receiving PNG delta patches with 12-byte headers,
     decoding them, and emitting coordinates + frame to the main GUI thread.
     """
     # Signal: (x, y, width, height, decoded_opencv_patch)
@@ -90,23 +91,47 @@ class VideoReceiverThread(QThread):
         super().__init__()
         self.host_ip = host_ip
         self.auth_code = auth_code
+        self._running = True
+        self._socket_lock = threading.Lock()
+        self.client_socket = None
+
+    def stop(self):
+        """Signals the loop to exit and shuts down the socket to unblock recv()."""
+        self._running = False
+        with self._socket_lock:
+            sock = self.client_socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def run(self):
         HEADER_SIZE = 12  # 4 bytes size + 2 bytes x + 2 bytes y + 2 bytes w + 2 bytes h
-        client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        with self._socket_lock:
+            if not self._running:
+                sock.close()
+                return
+            self.client_socket = sock
+
         try:
-            client_socket.connect((self.host_ip, 5050))
+            sock.connect((self.host_ip, 5050))
             
             # Send Authentication Token
             auth_payload = json.dumps({
                 "token": self.auth_code,
                 "client_os": "mac" if sys.platform == "darwin" else "windows"
             }).encode('utf-8')
-            client_socket.sendall(struct.pack(">L", len(auth_payload)) + auth_payload)
+            sock.sendall(struct.pack(">L", len(auth_payload)) + auth_payload)
 
-            while True:
+            while self._running:
                 # 1. Read 12-byte header
-                raw_header = recvall(client_socket, HEADER_SIZE)
+                raw_header = recvall(sock, HEADER_SIZE)
                 if not raw_header:
                     break
                 
@@ -114,21 +139,33 @@ class VideoReceiverThread(QThread):
                 size, x, y, w, h = struct.unpack(">LHHHH", raw_header)
                 
                 # 3. Read patch payload
-                frame_data = recvall(client_socket, size)
+                frame_data = recvall(sock, size)
                 if not frame_data:
                     break
                     
-                # 4. Decode JPEG patch to numpy array
+                # 4. Decode PNG patch to numpy array
                 nparr = np.frombuffer(frame_data, np.uint8)
                 patch = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
                 
-                if patch is not None:
+                if patch is not None and self._running:
                     self.patch_received.emit(x, y, w, h, patch)
                     
+        except OSError as e:
+            if self._running:
+                print(f"Video connection error: {e}")
         except Exception as e:
             print(f"Video connection error: {e}")
         finally:
-            client_socket.close()
+            with self._socket_lock:
+                self.client_socket = None
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 class RemoteDesktopClient(QMainWindow):
@@ -183,24 +220,31 @@ class RemoteDesktopClient(QMainWindow):
         """
         print("Shutting down connections...")
         
-        # 1. Close the input socket safely
-        if hasattr(self, 'input_socket') and self.input_socket:
+        # 1. Shutdown and close the input socket cleanly
+        if getattr(self, 'input_socket', None):
+            sock = self.input_socket
+            self.input_socket = None
             try:
-                self.input_socket.close()
-            except Exception as e:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError as e:
                 print(f"Error closing input socket: {e}")
 
-        # 2. Stop the video receiver thread
-        if hasattr(self, 'video_thread') and self.video_thread.isRunning():
-            # In PyQt, forcefully terminating threads can cause crashes.
-            # Calling quit() tells the thread's event loop to stop cleanly.
-            self.video_thread.quit()
-            self.video_thread.wait(1000) # Wait up to 1 second for it to finish
+        # 2. Stop the video receiver thread by shutting down its socket and waiting
+        if getattr(self, 'video_thread', None) and self.video_thread.isRunning():
+            self.video_thread.stop()
+            if not self.video_thread.wait(2000):
+                print("Warning: video receiver thread did not exit cleanly within timeout.")
             
         event.accept()
 
     def send_command(self, cmd_dict):
         """Packages a dictionary into JSON with the 4-byte header and sends it."""
+        if not self.input_socket:
+            return
         try:
             # Inject the OS info for keyboard mapping
             cmd_dict["client_os"] = "mac" if sys.platform == "darwin" else "windows"
